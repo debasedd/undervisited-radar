@@ -1,182 +1,233 @@
-// Undervisited Radar — rank the next Roblox breakout.
-// Reads one snapshot (JSON) from /input/<id>.in (or $MAKEFUN_INPUT_DIR),
-// writes {"ranked": [...]} to /output/<id>.out (or $MAKEFUN_OUTPUT_DIR).
-// Node 22, stdlib only. Deterministic: no randomness, no clock, fixed
-// iteration order, so the two grader runs write identical bytes.
+// Undervisited Radar — rank the Roblox games most likely to break out.
 //
-// Method (fitted on the 12 public practice snapshots + the brief example):
-//  1. Per game, a logistic-regression score from robust trend features:
-//     recent level, shrunk log-slope, spike ratio, post-spike retention,
-//     favorites share, session length, age, visits, level-vs-need, growth,
-//     consecutive rises, and number of nonzero days. Weights were fitted
-//     offline on the practice snapshots (leave-one-snapshot-out CV:
-//     92/100 dev points) and are frozen constants here.
-//  2. A week-type gate from platform drift: the median per-game log-slope
-//     and the established games' median day-13/day-0 ratio. When both are
-//     deep in no-breakout territory the week is a no-breakout week and the
-//     answer is the empty list (worth 5 points a test; any pick scores 0).
-//  3. Otherwise, rank by the score and list only games above a
-//     probability threshold, with the list length capped by week type:
-//     viral weeks list up to 10, normal up to 6, quiet up to 3 (a quiet
-//     week has only 2-4 breakouts, so a long list dilutes the DCG score
-//     below the bar).
+// Reads every *.in snapshot in /input (or $MAKEFUN_INPUT_DIR) and writes
+// {"ranked": [...]} to the matching *.out file in /output (or
+// $MAKEFUN_OUTPUT_DIR). Node 22, standard library only.
+//
+// How it decides: each eligible game (under 25,000 visits) gets a breakout
+// probability from a logistic regression over trend features of its 14
+// daily-visit counts. The fitted weights live in weights.json next to this
+// file (a plain data file, allowed by the rules) and are loaded at startup.
+// A platform-wide drift check first classifies the week: when the whole
+// platform is shrinking, no game is expected to break out, so the answer is
+// the empty list (which scores full marks on a no-breakout week, while any
+// pick scores zero). Otherwise the list length and probability cutoff adapt
+// to the week type — viral weeks get up to 10 picks, normal weeks 6, quiet
+// weeks only 3, because a long list dilutes the score when few games break
+// out.
+//
+// The program is fully deterministic: no randomness, no clock reads, no
+// network, and files are processed in sorted order, so two runs produce
+// byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+// The fitted model: 14 features, their standardisation constants, the
+// regression weights and the intercept. Loaded from the data file so the
+// code stays separate from the fitted numbers.
+const MODEL = JSON.parse(
+  readFileSync(new URL('./weights.json', import.meta.url), 'utf8'),
+);
+const FEATURE_NAMES: string[] = MODEL.feats;
+const MU: number[] = MODEL.mu;
+const SD: number[] = MODEL.sd;
+const W: number[] = MODEL.w;
+const B: number = MODEL.b;
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// ---- fitted logistic regression (v3full, l2=0.1, fit on all 13 public examples) ----
-const FEATS = ['log_lvl5', 'slope7', 'slope14', 'spike', 'ret', 'ret2', 'fav', 'sess', 'log_days', 'log_visits', 'l3need', 'growth7', 'inc', 'nz'];
-const MU = [4.3214, 0.0076, 0.0101, 1.1687, 0.6775, 0.658, 0.0525, 13.8967, 3.5723, 8.0599, -3.2834, 1.0818, 2.6092, 11.9295];
-const SD = [1.8413, 0.0865, 0.0648, 1.6939, 0.2696, 0.2363, 0.0298, 7.7471, 1.5816, 1.3162, 1.2118, 1.9298, 1.1402, 4.0282];
-const W = [-1.0492, -0.5805, 1.3475, 0.0413, 1.5106, -0.5811, 0.4427, 0.2781, -1.1202, 0.5613, 1.7247, 0.0157, 0.425, 0.3438];
-const B = -6.1281;
+// Week gate: both conditions together mean "no breakout this week".
+const GATE_MED_SLOPE = -0.015;
+const GATE_ESTAB_RATIO = 0.92;
+// Median slope above this means a viral week.
+const VIRAL_MED_SLOPE = 0.02;
+// Minimum probability to list a game, and the longest list, per week type.
+const MIN_PROB: Record<string, number> = { viral: 0.08, normal: 0.1, quiet: 0.15 };
+const MAX_PICKS: Record<string, number> = { viral: 10, normal: 6, quiet: 3 };
 
-// ---- week gate / type thresholds (from the practice snapshots) ----
-const GATE_SLOPE = -0.015; // median per-game log-slope below this + estab < 0.92 => no-breakout week
-const GATE_ESTAB = 0.92;
-const VIRAL_SLOPE = 0.02; // median slope above this => viral week
-
-// ---- per-type list rules ----
-const TAU = { viral: 0.08, normal: 0.10, quiet: 0.15 };
-const MAXLEN = { viral: 10, normal: 6, quiet: 3 };
-
-function median(xs) {
-  if (xs.length === 0) return 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
+function middleValue(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const half = sorted.length >> 1;
+  if (sorted.length % 2 === 1) return sorted[half];
+  return (sorted[half - 1] + sorted[half]) / 2;
 }
 
-function logSlope(dv) {
-  // Raw log-linear slope on the nonzero days (used for the week median).
-  const pts = [];
-  for (let i = 0; i < dv.length; i++) if (dv[i] > 0) pts.push([i, Math.log(dv[i])]);
-  if (pts.length < 5) return null;
-  const n = pts.length;
-  let mx = 0, my = 0;
-  for (const p of pts) { mx += p[0]; my += p[1]; }
-  mx /= n; my /= n;
-  let den = 0, num = 0;
-  for (const p of pts) { den += (p[0] - mx) ** 2; num += (p[0] - mx) * (p[1] - my); }
-  return den === 0 ? 0 : num / den;
+function average(values: number[]): number {
+  if (values.length === 0) return 0;
+  let total = 0;
+  for (const v of values) total += v;
+  return total / values.length;
 }
 
-// Log-linear slope on a slice, spike day excluded, shrunk toward 0 when
-// few points (a 2-point slope is one noisy jump, not a trend).
-function slopeShrunk(slice) {
-  let pts = [];
-  for (let i = 0; i < slice.length; i++) if (slice[i] > 0) pts.push([i, Math.log(slice[i])]);
-  if (pts.length >= 3) {
-    const vals = pts.map((p) => p[1]).sort((a, b) => a - b);
-    const mx = vals[vals.length - 1];
-    const medv = vals[vals.length >> 1];
-    if (mx - medv > Math.log(2.5)) pts = pts.filter((p) => p[1] < mx);
+// Ordinary least-squares slope of log(value) against day index, using only
+// the days with a nonzero count. Returns 0 when the slope is undefined.
+function leastSquaresSlope(points: [number, number][]): number {
+  const n = points.length;
+  if (n < 2) return 0;
+  let meanX = 0;
+  let meanY = 0;
+  for (const [x, y] of points) {
+    meanX += x;
+    meanY += y;
   }
-  const npts = pts.length;
-  let s = 0;
-  if (npts >= 2) {
-    let mx = 0, my = 0;
-    for (const p of pts) { mx += p[0]; my += p[1]; }
-    mx /= npts; my /= npts;
-    let den = 0, num = 0;
-    for (const p of pts) { den += (p[0] - mx) ** 2; num += (p[0] - mx) * (p[1] - my); }
-    s = den === 0 ? 0 : num / den;
+  meanX /= n;
+  meanY /= n;
+  let numerator = 0;
+  let denominator = 0;
+  for (const [x, y] of points) {
+    numerator += (x - meanX) * (y - meanY);
+    denominator += (x - meanX) * (x - meanX);
   }
-  return s * (npts / (npts + 3));
+  return denominator === 0 ? 0 : numerator / denominator;
 }
 
-function gameFeatures(g) {
-  const dv = g.daily_visits;
+// Raw log-linear slope of a game's daily visits (no spike handling, no
+// shrinkage). Used for the week-level drift. null when too few nonzero days.
+function rawLogSlope(daily: number[]): number | null {
+  const points: [number, number][] = [];
+  for (let i = 0; i < daily.length; i++) {
+    if (daily[i] > 0) points.push([i, Math.log(daily[i])]);
+  }
+  if (points.length < 5) return null;
+  return leastSquaresSlope(points);
+}
+
+// Shrunk log-linear slope of a slice of daily visits. A single huge day
+// (a spike) is dropped when it towers over the slice's middle value, and
+// the slope is pulled toward zero when it rests on few points, because a
+// two-point slope is one noisy jump, not a trend.
+function shrunkLogSlope(slice: number[]): number {
+  let points: [number, number][] = [];
+  for (let i = 0; i < slice.length; i++) {
+    if (slice[i] > 0) points.push([i, Math.log(slice[i])]);
+  }
+  if (points.length >= 3) {
+    const logs = points.map((p) => p[1]).sort((a, b) => a - b);
+    const top = logs[logs.length - 1];
+    const middle = logs[logs.length >> 1];
+    if (top - middle > Math.log(2.5)) {
+      points = points.filter((p) => p[1] < top);
+    }
+  }
+  const slope = leastSquaresSlope(points);
+  const count = points.length;
+  return slope * (count / (count + 3));
+}
+
+// The 14 trend features of one game, in the order FEATURE_NAMES lists.
+function extractFeatures(game: any): number[] {
+  const dv: number[] = game.daily_visits;
   const n = dv.length;
-  const last7 = dv.slice(-7);
-  const last5 = dv.slice(-5);
-  const lvl5 = median(last5);
-  const maxDv = Math.max(...dv);
-  const need = (100000 - g.visits) / 30;
-  const last1 = dv[n - 1];
-  const ret = last1 / Math.max(1, maxDv);
-  const ret2 = ((dv[n - 2] ?? last1) + last1) / 2 / Math.max(1, maxDv);
-  const spike = maxDv / Math.max(1, median(last7));
-  const first7 = dv.slice(0, 7).reduce((a, b) => a + b, 0) / 7;
-  const last7m = last7.reduce((a, b) => a + b, 0) / 7;
-  const growth7 = last7m / Math.max(1, first7);
-  let inc = 0;
-  for (let i = Math.max(1, n - 6); i < n; i++) if (dv[i] > dv[i - 1]) inc++;
-  const nz = dv.filter((v) => v > 0).length;
-  const f = {
-    log_lvl5: Math.log(Math.max(1, lvl5)),
-    slope7: slopeShrunk(last7),
-    slope14: slopeShrunk(dv),
-    spike: Math.log(Math.max(1, spike)),
-    ret,
-    ret2,
-    fav: g.favorites / Math.max(1, g.visits),
-    sess: g.avg_session_min,
-    log_days: Math.log(Math.max(1, g.days_since_release)),
-    log_visits: Math.log(Math.max(1, g.visits)),
-    l3need: Math.log(Math.max(0.01, lvl5 / need)),
-    growth7: Math.log(Math.max(0.01, growth7)),
-    inc,
-    nz,
+  const lastWeek = dv.slice(-7);
+  const lastFive = dv.slice(-5);
+  const recentLevel = middleValue(lastFive);
+  const peak = Math.max(...dv);
+  const perDayNeeded = (100000 - game.visits) / 30;
+  const yesterday = dv[n - 1];
+  const retention = yesterday / Math.max(1, peak);
+  const dayBefore = n >= 2 ? dv[n - 2] : yesterday;
+  const retention2 = ((dayBefore + yesterday) / 2) / Math.max(1, peak);
+  const spikeRatio = peak / Math.max(1, middleValue(lastWeek));
+  const earlyMean = average(dv.slice(0, 7));
+  const lateMean = average(lastWeek);
+  const growth = lateMean / Math.max(1, earlyMean);
+  let rises = 0;
+  for (let i = Math.max(1, n - 6); i < n; i++) {
+    if (dv[i] > dv[i - 1]) rises++;
+  }
+  const nonzeroDays = dv.filter((v) => v > 0).length;
+
+  const byName: Record<string, number> = {
+    log_lvl5: Math.log(Math.max(1, recentLevel)),
+    slope7: shrunkLogSlope(lastWeek),
+    slope14: shrunkLogSlope(dv),
+    spike: Math.log(Math.max(1, spikeRatio)),
+    ret: retention,
+    ret2: retention2,
+    fav: game.favorites / Math.max(1, game.visits),
+    sess: game.avg_session_min,
+    log_days: Math.log(Math.max(1, game.days_since_release)),
+    log_visits: Math.log(Math.max(1, game.visits)),
+    l3need: Math.log(Math.max(0.01, recentLevel / perDayNeeded)),
+    growth7: Math.log(Math.max(0.01, growth)),
+    inc: rises,
+    nz: nonzeroDays,
   };
-  return f;
+  return FEATURE_NAMES.map((name) => byName[name]);
 }
 
-function scoreGame(g) {
-  const f = gameFeatures(g);
+// Breakout probability of one game from its features.
+function breakoutProbability(game: any): number {
+  const features = extractFeatures(game);
   let z = B;
-  for (let i = 0; i < FEATS.length; i++) {
-    z += W[i] * ((f[FEATS[i]] - MU[i]) / SD[i]);
+  for (let i = 0; i < features.length; i++) {
+    z += W[i] * ((features[i] - MU[i]) / SD[i]);
   }
-  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+  const clamped = Math.max(-30, Math.min(30, z));
+  return 1 / (1 + Math.exp(-clamped));
 }
 
-function weekFeatures(games) {
-  const estab = games.filter((g) => g.visits >= 25000);
+// Platform drift for a snapshot: the median raw log-slope across games,
+// and the established games' (25k+ visits) median last-day / first-day
+// ratio. The second defaults to 1 when there are no established games.
+function weekDrift(games: any[]): { medSlope: number; estabRatio: number } {
+  const established = games.filter((g) => g.visits >= 25000);
   let estabRatio = 1;
-  if (estab.length > 0) {
-    const d0 = median(estab.map((g) => g.daily_visits[0]));
-    const d1 = median(estab.map((g) => g.daily_visits[g.daily_visits.length - 1]));
-    estabRatio = d1 / Math.max(1, d0);
+  if (established.length > 0) {
+    const firstDay = middleValue(established.map((g) => g.daily_visits[0]));
+    const lastDay = middleValue(
+      established.map((g) => g.daily_visits[g.daily_visits.length - 1]),
+    );
+    estabRatio = lastDay / Math.max(1, firstDay);
   }
-  const slopes = [];
+  const slopes: number[] = [];
   for (const g of games) {
-    const s = logSlope(g.daily_visits);
+    const s = rawLogSlope(g.daily_visits);
     if (s !== null) slopes.push(s);
   }
-  return { medSlope: median(slopes), estabRatio };
+  return { medSlope: middleValue(slopes), estabRatio };
 }
 
-function rankSnapshot(snap) {
-  const games = snap.games;
-  const wf = weekFeatures(games);
-  // No-breakout week: platform drift is deep negative and established
-  // games are shrinking. Any pick scores 0; the empty list scores 1.
-  if (wf.medSlope < GATE_SLOPE && wf.estabRatio < GATE_ESTAB) return [];
-  const type = wf.medSlope > VIRAL_SLOPE ? 'viral' : wf.medSlope > 0 ? 'normal' : 'quiet';
-  const scored = [];
-  for (const g of games) {
-    if (g.visits >= 25000) continue; // ineligible
-    scored.push([scoreGame(g), g.id]);
+// The ranked answer for one snapshot: [] on a no-breakout week, otherwise
+// the eligible games by descending probability, cut at the week type's
+// probability floor and list length.
+function rankSnapshot(snapshot: any): string[] {
+  const games: any[] = snapshot.games;
+  const drift = weekDrift(games);
+  if (drift.medSlope < GATE_MED_SLOPE && drift.estabRatio < GATE_ESTAB_RATIO) {
+    return [];
   }
+  const kind =
+    drift.medSlope > VIRAL_MED_SLOPE
+      ? 'viral'
+      : drift.medSlope > 0
+        ? 'normal'
+        : 'quiet';
+  const scored: [number, string][] = [];
+  for (const g of games) {
+    if (g.visits >= 25000) continue;
+    scored.push([breakoutProbability(g), g.id]);
+  }
+  // Array.sort is stable, so equal probabilities keep snapshot order.
   scored.sort((a, b) => b[0] - a[0]);
-  const tau = TAU[type];
-  const picks = [];
+  const floor = MIN_PROB[kind];
+  const cap = MAX_PICKS[kind];
+  const picks: string[] = [];
   for (const [p, id] of scored) {
-    if (p < tau) break;
+    if (p < floor) break;
     picks.push(id);
-    if (picks.length >= MAXLEN[type]) break;
+    if (picks.length >= cap) break;
   }
   return picks;
 }
 
-const files = readdirSync(INPUT_DIR).sort();
-for (const file of files) {
+const inputFiles = readdirSync(INPUT_DIR).sort();
+for (const file of inputFiles) {
   if (!file.endsWith('.in')) continue;
-  const snap = JSON.parse(readFileSync(join(INPUT_DIR, file), 'utf8'));
-  const ranked = rankSnapshot(snap);
+  const snapshot = JSON.parse(readFileSync(join(INPUT_DIR, file), 'utf8'));
+  const ranked = rankSnapshot(snapshot);
   const outName = file.slice(0, -3) + '.out';
   mkdirSync(OUTPUT_DIR, { recursive: true });
   writeFileSync(join(OUTPUT_DIR, outName), JSON.stringify({ ranked }) + '\n');

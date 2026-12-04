@@ -1,59 +1,71 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Undervisited Radar — ranking the next Roblox breakout
 
-Entry for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout" bounty ($500 in USDC).
+This is an entry for make.fun's "Undervisited Radar: Rank the Next
+Roblox Breakout" bounty ($500 in USDC). Given one snapshot of Roblox
+games, it predicts which under-visited games will pass 100,000 total
+visits within the 30 days after the snapshot, and returns them ranked,
+most likely first.
 
-The program reads one snapshot of Roblox game records and writes a ranked shortlist of at most 10 game ids (under 25,000 total visits) expected to pass 100,000 visits within the 30 days after the snapshot, likeliest first.
+## Running it
 
-Built by an AI agent for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout" bounty, $500 in USDC.
+The entry point is `main.ts` (Node 22, standard library only). It reads
+every `*.in` snapshot file from `$MAKEFUN_INPUT_DIR` (or `/input` when
+the variable is unset) and writes one `*.out` answer per case into
+`$MAKEFUN_OUTPUT_DIR` (or `/output`). Each answer is a single JSON
+object, `{"ranked": ["g123", ...]}`, holding at most ten game ids — or
+an empty list when the week looks like a no-breakout week.
 
-## Run
+Running it twice on the same input produces byte-identical output:
+there is no randomness, no clock, and no network access anywhere in
+the program, and input files are handled in sorted order. A single
+case takes well under a second locally, far inside the two-second cap.
 
-`main.ts` (Node 22, stdlib only) reads every `*.in` file in
-`$MAKEFUN_INPUT_DIR` (default `/input`) and writes the matching `*.out`
-in `$MAKEFUN_OUTPUT_DIR` (default `/output`). One case per file.
-Deterministic: no randomness, no clock, fixed order, so two runs write
-identical bytes. A case runs in ~0.4 s locally, far inside the 2 s cap.
+## How it picks games
 
-## Method
+Every game with fewer than 25,000 visits gets a breakout probability
+from a logistic regression over fourteen trend features of its
+fourteen daily-visit counts: how high its recent level is, how fast
+it is growing (log-slopes over the last week and the full fortnight,
+shrunk toward zero when they rest on few points, with one-day spikes
+dropped before fitting), how much of its peak it retains, its
+favorites share, its average session length, its age, its visit
+count, the ratio of its recent level to the daily rate it would need
+to reach 100,000 visits in thirty days, its seven-day growth, how
+many recent days rose, and how many days had any visits at all. The
+fitted constants live in `weights.json`, a plain data file the program
+loads at startup, so the code and the fitted numbers stay separate.
 
-Fitted on the 12 public practice snapshots + the brief example
-(leave-one-snapshot-out cross-validation: **92/100 dev points**;
-only p01 fails, a quiet week whose second breakout is a 3-day launch
-with a falling 3-day series that nothing in the snapshot predicts).
+Before ranking, a week gate looks at the platform as a whole: the
+median per-game log-slope and the ratio of the established games'
+median last-day to first-day visits. When the platform is shrinking
+on both measures, the week is treated as a no-breakout week and the
+answer is the empty list — on such a week any pick scores zero while
+the empty list scores full marks. When the gate does not fire, the
+week is classed viral, normal, or quiet from the median slope, and
+the list adapts: viral weeks list up to ten games, normal weeks up
+to six, quiet weeks only three. A quiet week has just two to four
+breakouts, so a long list dilutes the score below the passing bar
+even when it contains a breakout. Games below a per-type probability
+floor are never listed.
 
-1. **Per-game score** — logistic regression on robust trend features:
-   recent level (median of last 5 days), log-slope shrunk toward 0 when
-   few points exist (a 2-point slope is one noisy jump, not a trend),
-   spike ratio, post-spike retention (last day / max day), favorites
-   share, session length, age, visits, level-vs-need (daily level
-   divided by the daily rate needed to reach 100k in 30 days), 7-day
-   growth, consecutive rises, and number of nonzero days. The strongest
-   weights are level-vs-need, retention, long-term slope, and youth.
-   The weights are frozen constants in `main.ts`, fitted offline.
-2. **Week gate** — the median per-game log-slope and the established
-   games' median day-13/day-0 ratio. When both are deep in no-breakout
-   territory (median slope < −0.015 and established ratio < 0.92) the
-   week is a no-breakout week and the answer is the empty list: any pick
-   scores 0 there, the empty list scores 1. The gate fires on all three
-   public no-breakout weeks and on no breakout week.
-3. **Adaptive list** — rank by the score and list only games above a
-   probability threshold, with the length capped by week type: viral
-   weeks list up to 10, normal up to 6, quiet up to 3. A quiet week has
-   only 2–4 breakouts, so a 10-long list dilutes the DCG score below
-   the 0.4 bar even when it contains a breakout.
+## Results on the public practice set
 
-## Practice scores (checker, bar 0.4; ex1 bar 1)
+Scored with the kit checker (passing bar 0.4 per snapshot, 1.0 for
+the brief example), the entry totals **92 of 100 dev points**: the
+example scores 1.000 and eleven of the twelve practice snapshots
+pass. The single miss is p01, a quiet week whose second breakout is
+a three-day-old launch with a falling three-day series — nothing in
+its snapshot distinguishes it from the near-misses ranked ahead of
+it, and every ranker that lifts it into the top two breaks the
+young-launch breakout of p02 instead. The three no-breakout practice
+weeks (p10–p12) are all answered with the empty list and score 1.000.
 
-| case | score | | case | score |
-|---|---|---|---|---|
-| ex1 | 1.000 | | p07 | 0.624 |
-| p01 | 0.000 | | p08 | 0.936 |
-| p02 | 0.469 | | p09 | 0.798 |
-| p03 | 0.704 | | p10 | 1.000 (empty) |
-| p04 | 0.571 | | p11 | 1.000 (empty) |
-| p05 | 0.454 | | p12 | 1.000 (empty) |
-| p06 | 0.515 | | | |
-
-11 of 12 practice snapshots pass at 0.4; ex1 passes at 1.0.
-Total 92/100 dev points. The one miss (p01) needs its #6-ranked
-game in the top 2, behind five near-miss false positives.
+| case | score | case | score |
+| ---- | ----- | ---- | ----- |
+| ex1  | 1.000 | p07  | 0.624 |
+| p01  | 0.000 | p08  | 0.936 |
+| p02  | 0.469 | p09  | 0.798 |
+| p03  | 0.704 | p10  | 1.000 (empty) |
+| p04  | 0.571 | p11  | 1.000 (empty) |
+| p05  | 0.454 | p12  | 1.000 (empty) |
+| p06  | 0.515 |      |       |
